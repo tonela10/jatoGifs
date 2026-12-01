@@ -7,10 +7,12 @@ import { isAdmin } from '../cloudflare/access.mjs';
 
 const site = 'https://jato.sediles.dev';
 const seed = readFileSync(new URL('../cloudflare/migrations/0001_catalog.sql', import.meta.url), 'utf8');
+const names = readFileSync(new URL('../cloudflare/migrations/0002_gif_names.sql', import.meta.url), 'utf8');
 
 function db() {
   const sql = new DatabaseSync(':memory:');
   sql.exec(seed);
+  sql.exec(names);
   return { prepare(query) {
     const stmt = sql.prepare(query);
     return { bind: (...args) => ({
@@ -21,10 +23,10 @@ function db() {
 }
 
 const get = (path = '/api/catalog') => new Request(site + path);
-const post = (gif, { path = '/', action, origin = site } = {}) => new Request(site + path, {
+const post = (gif, { path = '/', action, origin = site, name } = {}) => new Request(site + path, {
   method: 'POST',
   headers: { Origin: origin, 'CF-Connecting-IP': '192.0.2.5' },
-  body: new URLSearchParams(action ? { gif, action } : { gif }),
+  body: new URLSearchParams({gif, ...(action && {action}), ...(name && {name})}),
 });
 const allow = { limit: async () => ({success:true}) };
 
@@ -52,6 +54,7 @@ test('public additions verify GIPHY, deduplicate and update the same catalogue; 
   assert.equal((await app.fetch(post('https://attacker.invalid/gifs/sampleId'), env)).status, 400);
   assert.equal((await app.fetch(post('notFound'), env)).status, 422);
   assert.equal((await app.fetch(post('https://giphy.com/gifs/test-sampleId'), env)).status, 303);
+  assert.match(await (await app.fetch(get('/'), env)).text(), /<span class="gif-name">test<\/span>/);
   assert.equal((await app.fetch(post('sampleId'), env)).status, 409);
   assert.equal((await app.fetch(post('sampleId', {action:'remove'}), env)).status, 400);
   assert.equal((await (await app.fetch(get(), env)).json()).ids.at(-1), 'sampleId');
@@ -75,13 +78,27 @@ test('rate limit blocks submissions before looking up the GIF', async () => {
 
 test('GIPHY lookup uses a fixed endpoint and distinguishes not found from an upstream failure', async () => {
   assert.equal(await verifyGif('sampleId', async (url, init) => {
-    assert.equal(url.origin + url.pathname, 'https://giphy.com/services/oembed');
-    assert.equal(url.searchParams.get('url'), 'https://giphy.com/gifs/sampleId');
+    assert.equal(url, 'https://media.giphy.com/media/sampleId/giphy.gif');
+    assert.equal(init.method, 'HEAD');
     assert.equal(init.redirect, 'manual');
-    return Response.json({provider_name:'GIPHY'});
+    return new Response(null, {headers:{'Content-Type':'image/gif'}});
   }), true);
-  for (const status of [302, 403, 404]) assert.equal(await verifyGif('sampleId', async () => new Response(null, {status})), false);
+  for (const status of [403, 404]) assert.equal(await verifyGif('sampleId', async () => new Response(null, {status})), false);
   await assert.rejects(verifyGif('sampleId', async () => new Response(null, {status:503})), /availability check failed/);
+});
+
+test('catalogue names are escaped, optional, and do not alter the extension API', async () => {
+  const app = createWorker({checkGif:async () => true});
+  const env = { CATALOG_DB:db(), ADD_RATE_LIMIT:allow };
+  assert.equal((await app.fetch(post('https://giphy.com/gifs/approved-brook-github-oMGigsE1UZP8Erag74', {name:'Brook <aprobado>'}), env)).status, 303);
+  const html = await (await app.fetch(get('/'), env)).text();
+  assert.match(html, /Brook &lt;aprobado&gt;/);
+  assert.match(html, /media\.giphy\.com\/media\/oMGigsE1UZP8Erag74\/200w\.gif/);
+  assert.match(html, /Ronaldinho/);
+  const result = await (await app.fetch(get(), env)).json();
+  assert.deepEqual(Object.keys(result), ['version', 'ids']);
+  assert.equal(result.ids.at(-1), 'oMGigsE1UZP8Erag74');
+  assert.equal((await app.fetch(post('second', {name:'x'.repeat(101)}), env)).status, 400);
 });
 
 test('verified Worker Access context must match the application and owner', async () => {

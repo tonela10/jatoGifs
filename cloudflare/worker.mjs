@@ -19,8 +19,8 @@ export function parseId(entry) {
 }
 
 async function list(db) {
-  const { results } = await db.prepare('SELECT id FROM gifs ORDER BY position LIMIT ?').bind(MAX_GIFS).all();
-  return results.map(({ id }) => id);
+  const { results } = await db.prepare('SELECT id, name FROM gifs ORDER BY position LIMIT ?').bind(MAX_GIFS).all();
+  return results;
 }
 
 async function readForm(request) {
@@ -48,15 +48,14 @@ function plain(body, status) {
 const messages = { added: 'GIF añadido. Vuelve a abrir /gif para verlo.', removed: 'GIF quitado del catálogo.' };
 
 export async function verifyGif(id, fetcher = globalThis.fetch.bind(globalThis)) {
-  const url = new URL('https://giphy.com/services/oembed');
-  url.searchParams.set('url', `https://giphy.com/gifs/${id}`);
+  const url = `https://media.giphy.com/media/${id}/giphy.gif`;
   const response = await fetcher(url, {
-    headers: { Accept: 'application/json' },
+    method: 'HEAD',
     redirect: 'manual',
     signal: AbortSignal.timeout(6000),
   });
-  if ([400, 403, 404, 410].includes(response.status) || (response.status >= 300 && response.status < 400)) return false;
-  if (!response.ok || !response.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) {
+  if ([400, 403, 404, 410].includes(response.status)) return false;
+  if (!response.ok || !response.headers.get('Content-Type')?.toLowerCase().startsWith('image/gif')) {
     const error = new Error('GIPHY availability check failed');
     error.upstreamStatus = response.status;
     throw error;
@@ -80,7 +79,7 @@ export function createWorker({ checkAdmin = isAdmin, checkGif = verifyGif } = {}
       try {
         if (pathname === '/admin' && method === 'GET') return redirect('/', 302);
         if (pathname === '/api/catalog' && method === 'GET') {
-          return Response.json({ version: 1, ids: await list(env.CATALOG_DB) }, { headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+          return Response.json({ version: 1, ids: (await list(env.CATALOG_DB)).map(({ id }) => id) }, { headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
         }
         if ((!manage && pathname !== '/') || !['GET', 'POST'].includes(method)) return plain('No encontrado.', 404);
         if (manage && !await checkAdmin(request, env, undefined, ctx)) return plain('Inicia sesión en Cloudflare Access con el correo autorizado para administrar el catálogo.', 403);
@@ -106,6 +105,15 @@ export function createWorker({ checkAdmin = isAdmin, checkGif = verifyGif } = {}
           return redirect('/manage?status=removed');
         }
         if (action !== null) return plain('Acción no permitida.', 400);
+        const name = (form.get('name') || '').trim();
+        if (name.length > 100) return page('El nombre puede tener hasta 100 caracteres.', 400);
+        let derivedName = '';
+        try {
+          const path = new URL(form.get('gif')).pathname;
+          const slug = path.match(/^\/gifs\/([^/]+)\/?$/)?.[1];
+          if (slug?.endsWith('-' + id)) derivedName = slug.slice(0, -id.length - 1).replace(/-/g, ' ');
+        } catch { /* An ID alone has no title. */ }
+        const gifName = name || derivedName.slice(0, 100) || id;
         try {
           if (!await checkGif(id)) return page('GIPHY no confirma que ese GIF sea público. Revisa el enlace.', 422);
         } catch (error) {
@@ -113,11 +121,11 @@ export function createWorker({ checkAdmin = isAdmin, checkGif = verifyGif } = {}
           return page('No pudimos comprobar el GIF en GIPHY. Inténtalo de nuevo.', 503);
         }
         const { meta } = await env.CATALOG_DB.prepare(
-          'INSERT INTO gifs (id) SELECT ? WHERE (SELECT count(*) FROM gifs) < ? ON CONFLICT(id) DO NOTHING'
-        ).bind(id, MAX_GIFS).run();
+          'INSERT INTO gifs (id, name) SELECT ?, ? WHERE (SELECT count(*) FROM gifs) < ? ON CONFLICT(id) DO NOTHING'
+        ).bind(id, gifName, MAX_GIFS).run();
         if (meta.changes === 0) {
-          const ids = await list(env.CATALOG_DB);
-          return cataloguePage(ids, { message: ids.includes(id) ? 'Ese GIF ya está en el catálogo.' : 'El catálogo admite hasta 100 GIF. Pide al propietario que quite alguno.', status: 409 });
+          const gifs = await list(env.CATALOG_DB);
+          return cataloguePage(gifs, { message: gifs.some(gif => gif.id === id) ? 'Ese GIF ya está en el catálogo.' : 'El catálogo admite hasta 100 GIF. Pide al propietario que quite alguno.', status: 409 });
         }
         return redirect('/?status=added');
       } catch (error) {
